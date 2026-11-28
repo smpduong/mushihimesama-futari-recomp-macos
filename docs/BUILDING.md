@@ -8,17 +8,19 @@ game/runtime cache. No game files are included here.
 
 ## Build validation result
 
-An Apple-silicon build completed from a fresh source clone at commit `f9d2e3a`
-(tree `6bc4db49`), a cold SDK checkout and dependency cache, and the supported
-nine user-supplied XEX inputs. The worker first resolved source-level template,
-SDK-patch, and resume issues, then resumed the same tool-owned external build
-lane. Compilation and verification of all 15 expected deliverables passed:
-the host executable, eight module libraries, runtime, GPU and Tracy libraries,
-two Vulkan libraries, and the Vulkan ICD file.
+A cold Apple-silicon build from public commit `9648633` verified the nine
+input XEX files and compiled all 15 expected outputs after resuming in the
+same clean build lane. A subsequent launcher/replay update was packaged
+locally with those guest/runtime outputs and four content profiles, and
+passed strict code-signature verification. The build host was an M5 Max
+running macOS 27; older OS versions and other Macs were not tested here.
 
-No game launch, live rendering/input, gameplay, or new personal-app packaging
-was performed. The build result does not show equivalence to the separately
-reported historical personal app or establish compatibility across modes.
+The gameplay smoke test used the same guest code, runtime libraries and launch
+bindings in a separately registered local test window. It covered a short
+Arrange → Novice → Original run, recording and replay to Game Over with the
+same final score, and a legacy Black Label → Xbox 360 → Original replay
+imported from a different package build, played and returned to its replay list.
+These are specific tested paths, not an all-modes compatibility claim.
 
 ## Supported inputs
 
@@ -184,7 +186,26 @@ destination. No install or packaging action is performed by the base build.
 
 CI checks the exact public source tree and selected synthetic tests only. It
 does not fetch dependencies, compile the game, run the app, or test gameplay.
-The successful build described above is a local compile/artifact result only.
-Historical user-reported acceptance applies to a specific older personal app
-and remains separate from this new pure-recompilation workflow. Report build,
-launch, packaging, and gameplay evidence as separate gates.
+The build, signature, and gameplay checks above are local, separate checks.
+Earlier results from the historical personal app are not evidence for this
+package. All testing used user-supplied game data; none is distributed here.
+
+### Keyboard and experimental replay testing on macOS
+
+In the launcher build, use **WASD or the arrow keys** for directional input,
+**E or Space** for A (confirm), **Q or Backspace** for B (back), and **Return**
+for Start. J/K map to X/Y. Keyboard controller emulation does not capture the
+mouse; a physical controller can still be used.
+
+Ordinary replay import still requires the exact package build and selected
+content. To try a trusted replay exported from another build, choose the same
+content, tick **Test a replay from another build**, and then import and confirm
+the warning. This skips only the build ID equality check. The launcher creates
+a separate test profile, preserves the original archive and regular saves, and
+disables export while the test is selected. Unchecking the box returns the
+launcher to the regular profile. A successful import does not prove playback:
+open **Replay Data** in the exact in-game variant that recorded it. For
+example, **Black Label → Xbox 360** and **Black Label → Arcade** show
+different replay lists even when both use the same local storage. Compare the
+run through its end. Mismatched runtime behavior can desync, freeze, or crash
+even when the archive checks pass.

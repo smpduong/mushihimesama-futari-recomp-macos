@@ -520,14 +520,16 @@ static FileMap readArchive(const std::string& path) {
 }
 
 static std::string validateArchive(FileMap& files, const std::string& content,
-                                   const std::string& build) {
+                                   const std::string& build, bool experimental) {
   auto manifest = files.find("manifest.json");
   need(manifest != files.end() && manifest->second.size() <= 65536, "Missing or oversized manifest.json");
   NSDictionary* m = parseJSON(manifest->second);
   need(jsonString(m, @"format") == kFormat && jsonString(m, @"title") == kTitle &&
        jsonString(m, @"profile") == kProfile, "Wrong replay format, title, or profile");
-  need(jsonString(m, @"content") == content && jsonString(m, @"build_sha256") == build,
-       "Replay is for another content selection or build");
+  need(jsonString(m, @"content") == content, "Replay is for another content selection");
+  const std::string sourceBuild = jsonString(m, @"build_sha256");
+  need(validBuild(sourceBuild), "Invalid source build identity");
+  need(sourceBuild == build || experimental, "Replay is for another build");
   std::string package = jsonString(m, @"package");
   validatePackageName(package);
   NSDictionary* roster = m[@"files"];
@@ -550,6 +552,10 @@ static std::string validateArchive(FileMap& files, const std::string& content,
   }
   need(hasReplay, "No confirmed replay payload");
   validateHeader(files.at("header.bin"), package);
+  if (sourceBuild != build) {
+    std::cerr << "EXPERIMENTAL cross-build replay: source=" << sourceBuild
+              << " destination=" << build << "; playback may desync, freeze or crash.\n";
+  }
   files.erase("manifest.json");
   return package;
 }
@@ -1044,18 +1050,27 @@ static void exportReplays(const std::string& dataRoot, const std::string& destin
 }
 
 static void importReplay(const std::string& archivePath, const std::string& dataRoot,
-                         const std::string& content, const std::string& build) {
+                         const std::string& content, const std::string& build, bool experimental = false) {
   need(validContent(content) && validBuild(build), "Invalid content or package build identity");
   need(archivePath.size() >= sizeof(kExtension) - 1 &&
        archivePath.compare(archivePath.size() - (sizeof(kExtension) - 1), sizeof(kExtension) - 1, kExtension) == 0,
        "Choose one .futari-replay archive");
   Lock lock(dataRoot);
+  if (experimental) {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(dataRoot.c_str()), &closedir);
+    need(dir != nullptr, "Cannot inspect replay test profile");
+    while (auto* entry = nextDirectoryEntry(dir.get(), dataRoot)) {
+      const std::string name = entry->d_name;
+      need(name == "." || name == ".." || name == ".futari-profile.lock",
+           "Cross-build test requires a new, empty profile");
+    }
+  }
   recoverPendingImport(dataRoot, content, build);
   std::string archiveHash = sha256(readRegular(archivePath, kArchiveLimit));
   FileMap files = readArchive(archivePath);
   need(sha256(readRegular(archivePath, kArchiveLimit)) == archiveHash,
        "Replay archive changed while it was being validated");
-  std::string package = validateArchive(files, content, build);
+  std::string package = validateArchive(files, content, build, experimental);
   std::string title = dataRoot + "/" + kProfile + "/" + kTitle;
   std::string target = title + "/00000001/" + package;
   std::string header = title + "/Headers/00000001/" + package + ".header";
@@ -1138,13 +1153,15 @@ int main(int argc, char** argv) {
         futari_replay::exportReplays(argv[2], argv[3], argv[4], argv[5]);
       } else if (argc == 6 && std::string(argv[1]) == "--import") {
         futari_replay::importReplay(argv[2], argv[3], argv[4], argv[5]);
+      } else if (argc == 6 && std::string(argv[1]) == "--experimental-cross-build-import") {
+        futari_replay::importReplay(argv[2], argv[3], argv[4], argv[5], true);
       } else if (argc == 5 && std::string(argv[1]) == "--recover") {
         futari_replay::need(futari_replay::validContent(argv[3]) && futari_replay::validBuild(argv[4]),
                             "Invalid content or package build identity");
         futari_replay::Lock lock(argv[2]);
         futari_replay::recoverPendingImport(argv[2], argv[3], argv[4]);
       } else {
-        throw std::runtime_error("Usage: --export USER_DATA EXPORT_DESTINATION CONTENT BUILD_SHA256 | --import ARCHIVE USER_DATA CONTENT BUILD_SHA256 | --recover USER_DATA CONTENT BUILD_SHA256");
+        throw std::runtime_error("Usage: --export USER_DATA EXPORT_DESTINATION CONTENT BUILD_SHA256 | --import ARCHIVE USER_DATA CONTENT BUILD_SHA256 | --experimental-cross-build-import ARCHIVE EMPTY_USER_DATA CONTENT BUILD_SHA256 | --recover USER_DATA CONTENT BUILD_SHA256");
       }
       return 0;
     } catch (const std::exception& e) {

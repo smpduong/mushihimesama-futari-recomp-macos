@@ -537,6 +537,9 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
 @property(nonatomic, strong) NSButton* importButton;
 @property(nonatomic, strong) NSButton* exportButton;
 @property(nonatomic, strong) NSButton* fullscreenToggle;
+@property(nonatomic, strong) NSButton* crossBuildToggle;
+@property(nonatomic, strong) NSString* replayTestRoot;
+@property(nonatomic) BOOL replayTestReady;
 @property(nonatomic, strong) NSTextField* status;
 @property(nonatomic, strong) NSTextField* details;
 @property(nonatomic, strong) NSTask* child;
@@ -602,6 +605,12 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
   self.fullscreenToggle = [NSButton checkboxWithTitle:@"Start in fullscreen" target:self action:@selector(settingsChanged:)];
   self.fullscreenToggle.frame = NSMakeRect(24, 246, 230, 24);
   self.fullscreenToggle.state = fullscreen ? NSControlStateValueOn : NSControlStateValueOff;
+  self.crossBuildToggle = [NSButton checkboxWithTitle:@"Test a replay from another build"
+      target:self action:@selector(crossBuildChanged:)];
+  self.crossBuildToggle.frame = NSMakeRect(245, 246, 278, 24);
+  NSTextField* keys = [NSTextField wrappingLabelWithString:
+      @"Keyboard: WASD or arrows to move. E / Space to confirm or shoot. Q / Backspace to go back. Return to start or pause. J / K for X / Y."];
+  keys.frame = NSMakeRect(24, 106, 500, 42);
   NSButton* saves = [self button:@"Show saves" action:@selector(showSaves:) frame:NSMakeRect(24, 24, 110, 30)];
   NSButton* logs = [self button:@"Show logs" action:@selector(showLogs:) frame:NSMakeRect(146, 24, 100, 30)];
   NSButton* exchange = [self button:@"Show replay folder" action:@selector(showExchange:) frame:NSMakeRect(258, 24, 160, 30)];
@@ -617,6 +626,7 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
   [self.window.contentView addSubview:self.launchButton]; [self.window.contentView addSubview:self.importButton];
   [self.window.contentView addSubview:self.exportButton]; [self.window.contentView addSubview:self.status];
   [self.window.contentView addSubview:self.details]; [self.window.contentView addSubview:self.fullscreenToggle];
+  [self.window.contentView addSubview:self.crossBuildToggle]; [self.window.contentView addSubview:keys];
   [self.window.contentView addSubview:saves]; [self.window.contentView addSubview:logs]; [self.window.contentView addSubview:exchange];
   [self.window center]; [self.window makeKeyAndOrderFront:nil];
   NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Main Menu"];
@@ -643,6 +653,15 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
   }
 }
 - (void)contentChanged:(id)sender { if (!self.child.isRunning && !self.helperTask.isRunning) [self refreshProfile]; }
+- (void)crossBuildChanged:(id)sender {
+  if (self.child.isRunning || self.helperTask.isRunning) return;
+  self.replayTestRoot = nil;
+  self.replayTestReady = NO;
+  [self refreshProfile];
+  if (self.crossBuildToggle.state == NSControlStateValueOn) {
+    self.status.stringValue = @"Select matching content, then import a trusted replay into a fresh test profile. Your regular saves will not be used.";
+  }
+}
 - (void)settingsChanged:(id)sender {
   if (self.child.isRunning || self.helperTask.isRunning) return;
   try {
@@ -663,7 +682,7 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
     NSString* bundle = NSBundle.mainBundle.bundlePath;
     LProfile p = LLoadProfile(bundle, content);
     LValidatePackageAndProfile(bundle, p);
-    self.profileRoot = [[self.supportRoot stringByAppendingPathComponent:@"Profiles"]
+    self.profileRoot = self.replayTestRoot ?: [[self.supportRoot stringByAppendingPathComponent:@"Profiles"]
         stringByAppendingPathComponent:content];
     self.activeContent = content;
     self.details.stringValue = [NSString stringWithFormat:@"Profile: %@  •  Build: %@…", content,
@@ -677,14 +696,17 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
 }
 - (void)updateControls {
   BOOL running = self.child.isRunning || self.helperTask.isRunning;
-  self.content.enabled = !running;
-  self.launchButton.enabled = !running;
+  BOOL testing = self.crossBuildToggle.state == NSControlStateValueOn;
+  self.content.enabled = !running && !self.replayTestRoot;
+  self.launchButton.enabled = !running && (!testing || self.replayTestReady);
   self.importButton.enabled = !running;
-  self.exportButton.enabled = !running;
+  self.exportButton.enabled = !running && !testing;
+  self.crossBuildToggle.enabled = !running;
   self.fullscreenToggle.enabled = !running;
 }
 - (void)launchGame:(id)sender {
-  if (self.child.isRunning || self.helperTask.isRunning) return;
+  if (self.child.isRunning || self.helperTask.isRunning ||
+      (self.crossBuildToggle.state == NSControlStateValueOn && !self.replayTestReady)) return;
   int consoleFD = -1;
   NSTask* launchTask = nil;
   NSFileHandle* childConsole = nil;
@@ -746,7 +768,16 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
       [@"--log_file=" stringByAppendingString:self.activeLog], @"--log_level=info", @"--gpu_plugin=xenos",
       @"--protect_zero=false", [NSString stringWithFormat:@"--fullscreen=%@",
           self.fullscreenToggle.state == NSControlStateValueOn ? @"true" : @"false"],
-      @"--window_width=960", @"--window_height=540", @"--mnk_mode=false",
+      @"--window_width=960", @"--window_height=540", @"--mnk_mode=true", @"--mnk_mouse=false",
+      @"--keybind_dpad_up=W,Up", @"--keybind_dpad_down=S,Down",
+      @"--keybind_dpad_left=A,Left", @"--keybind_dpad_right=D,Right",
+      @"--keybind_lstick_up=Shift+W", @"--keybind_lstick_down=Shift+S",
+      @"--keybind_lstick_left=Shift+A", @"--keybind_lstick_right=Shift+D",
+      @"--keybind_rstick_up=Shift+Up", @"--keybind_rstick_down=Shift+Down",
+      @"--keybind_rstick_left=Shift+Left", @"--keybind_rstick_right=Shift+Right",
+      @"--keybind_a=E,Space", @"--keybind_b=Q,Backspace", @"--keybind_start=Return",
+      @"--keybind_x=J", @"--keybind_y=K", @"--keybind_rstick_press=H",
+      @"--keybind_left_trigger=I", @"--keybind_right_trigger=O",
       @"--futari_replay_saved_game_compat=true"]];
     (void)args;
     NSTask* task = [[NSTask alloc] init]; launchTask = task;
@@ -830,6 +861,7 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
     LProfile profile = LLoadProfile(bundle, [self contentId]); LValidatePackageAndProfile(bundle, profile);
     NSTask* task = [[NSTask alloc] init]; helperTask = task;
     task.executableURL = [NSURL fileURLWithPath:helper];
+    BOOL experimental = [arguments.firstObject isEqual:@"--experimental-cross-build-import"];
     NSMutableArray* args = [NSMutableArray arrayWithArray:arguments];
     if ([arguments.firstObject isEqual:@"--recover"]) {
       LRequire(arguments.count == 1, @"Replay recovery does not take additional options.");
@@ -840,7 +872,13 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
       args = [NSMutableArray arrayWithObject:@"--export"];
       [args addObjectsFromArray:@[self.profileRoot, arguments[1], profile.content, profile.build]];
     } else {
-      LRequire(arguments.count == 2 && [arguments[0] isEqual:@"--import"], @"Import requires one selected archive.");
+      LRequire(arguments.count == 2 && (experimental || [arguments[0] isEqual:@"--import"]),
+               @"Import requires one selected archive.");
+      if (experimental) {
+        LRequire(self.crossBuildToggle.state == NSControlStateValueOn && self.replayTestRoot &&
+                 [self.profileRoot isEqual:self.replayTestRoot], @"Experimental import requires a test profile.");
+        LMakeDirectory(self.profileRoot);
+      }
       [args addObjectsFromArray:@[self.profileRoot, profile.content, profile.build]];
     }
     task.arguments = args; task.currentDirectoryURL = [NSURL fileURLWithPath:self.supportRoot];
@@ -857,7 +895,12 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
       [helperOutput synchronizeFile]; [helperOutput closeFile];
       FutariLauncherDelegate* strongSelf = weakSelf; if (!strongSelf) return;
       if (strongSelf.helperTask == finished) strongSelf.helperTask = nil;
-      if ([label isEqual:@"Replay import recovery"]) {
+      if (experimental) {
+        strongSelf.replayTestReady = finished.terminationStatus == 0;
+        strongSelf.status.stringValue = strongSelf.replayTestReady ?
+            @"Imported into a fresh test profile. Press Play and open the in-game Replay menu. Playback is not verified." :
+            @"Experimental import stopped. Your regular saves were not used. Open Show logs for details, or import again to try in a fresh test profile.";
+      } else if ([label isEqual:@"Replay import recovery"]) {
         strongSelf.status.stringValue = finished.terminationStatus == 0 ?
             [NSString stringWithFormat:@"Replay import recovery completed. The game was not launched; press Play when ready. Log: %@", output] :
             [NSString stringWithFormat:@"Replay import recovery stopped safely (status %d). The game was not launched; see %@", (int)finished.terminationStatus, output];
@@ -882,7 +925,7 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
   }
 }
 - (void)importReplay:(id)sender {
-  if (self.child.isRunning) return;
+  if (self.child.isRunning || self.helperTask.isRunning) return;
   try {
     NSString* imports = [self.exchangeRoot stringByAppendingPathComponent:@"Imports"];
     LMakeDirectory(imports);
@@ -890,11 +933,26 @@ static void LWriteSettingsAtomicallyForTest(NSString* path, NSData* bytes, int f
     panel.allowsMultipleSelection = NO; panel.allowedFileTypes = @[@"futari-replay"];
     panel.directoryURL = [NSURL fileURLWithPath:imports isDirectory:YES];
     if ([panel runModal] != NSModalResponseOK) return;
-    [self runHelper:@[@"--import", panel.URL.path] label:@"Replay import"];
+    if (self.crossBuildToggle.state == NSControlStateValueOff) {
+      [self runHelper:@[@"--import", panel.URL.path] label:@"Replay import"];
+      return;
+    }
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Try this replay in a fresh test profile?";
+    alert.informativeText = @"Only use a replay you trust. A replay made with another build may desync, freeze, or crash. It must match the selected content. Your regular saves will not be used; exporting from the test profile is disabled.";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Import into test profile"];
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    self.replayTestReady = NO;
+    self.replayTestRoot = [[self.supportRoot stringByAppendingPathComponent:@"Replay Tests"]
+        stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    self.profileRoot = self.replayTestRoot;
+    [self runHelper:@[@"--experimental-cross-build-import", panel.URL.path] label:@"Experimental replay import"];
   } catch (const std::exception& e) { self.status.stringValue = [NSString stringWithUTF8String:e.what()]; }
 }
 - (void)exportReplays:(id)sender {
-  if (self.child.isRunning) return;
+  if (self.child.isRunning || self.helperTask.isRunning || self.crossBuildToggle.state == NSControlStateValueOn) return;
   try {
     NSString* exports = [self.exchangeRoot stringByAppendingPathComponent:@"Exports"];
     LMakeDirectory(exports);

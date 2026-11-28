@@ -13,17 +13,25 @@ private decompilation overrides or a prebuilt guest/runtime cache. The base
 build does not require DLC. See [`docs/BUILDING.md`](docs/BUILDING.md) for
 prerequisites, commands, and the current build-validation boundary.
 
-The fresh-source Apple-silicon build and all 15 expected deliverables were
-verified from the supported nine-XEX input set. This establishes compile and
-artifact validation only: the build was not launched, gameplay and the new
-personal-app package were not tested, and this result does not establish
-equivalence to the separately reported older personal app. Those historical
-reports apply only to specific combinations: One Base Arrange Arrange /
-Original difficulty / Reco full run; a real replay saved, relaunched, exported,
-imported into a fresh second profile, and played through; Black Label past the
-Stage 1 boss and replay in God mode; and Ver. 1.01 and Both reported working.
-They do not imply all modes, stages, profiles, or this new pure-recomp build
-have been gameplay-tested.
+## Build and play on Apple silicon
+
+Start with the [supported Ver. 1.5 game files and build tools](docs/BUILDING.md).
+From the source clone, point the build at your extracted Xbox 360 game:
+
+```sh
+python3 -B scripts/futari.py --game-dir "$HOME/Games/Futari-15" \
+  --build-root "$HOME/futari-build" --stage build
+```
+
+No DLC is needed to compile the base game. For the local Finder app, see the
+[profile staging and packaging commands](docs/BUILDING.md#optional-personal-app-packaging).
+The repository distributes source only, not a prebuilt app.
+
+A cold Apple-silicon build and signed local package were verified. Live testing
+covered keyboard play and a saved replay through Game Over in Arrange Novice,
+plus playback of an older cross-build replay in Black Label Xbox 360. Other
+modes, longer runs, physical controllers and other Macs were not covered by
+this test. See [keyboard and replay controls](docs/BUILDING.md#keyboard-and-experimental-replay-testing-on-macos).
 
 The root [`LICENSE`](LICENSE) covers original project-authored material only.
 Third-party notices and license scope are in
