@@ -141,10 +141,10 @@ index 0ede54262059bff41c8c1f5047602fe406d68e03..4a95dfeb682dc0c6535196677530d15a
    }
  };
 diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
-index 3c2fe09065d089f949314425bd08e09ab5082d68..bd19a7e95bab2e8a7d0245d5d1edd744cfc84fbc 100644
+index 3c2fe09065d089f949314425bd08e09ab5082d68..778f9dadafa4c5721e173fca2a6b60d903bbefb5 100644
 --- a/include/rex/ppc/intrinsics.h
 +++ b/include/rex/ppc/intrinsics.h
-@@ -393,6 +393,98 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+@@ -393,6 +393,129 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
    return simde_mm_packus_epi16(r_lo, r_hi);
  }
  
@@ -238,6 +238,37 @@ index 3c2fe09065d089f949314425bd08e09ab5082d68..bd19a7e95bab2e8a7d0245d5d1edd744
 +  r = simde_mm_blendv_ps(r, simde_mm_setzero_ps(), too_small);
 +  const simde__m128 qnan = simde_mm_or_ps(x, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000)));
 +  return simde_mm_blendv_ps(r, qnan, is_nan);
++}
++
++
++// F-12: fctiw/fctiwz/fctid/fctidz results as the QEMU 970 oracle gives them.
++// The host conversion is not used: SIMDe's non-x86 cvtsd_si* rounds half away
++// from zero (ignoring the FPSCR rounding mode), and x86 returns 0x8000... for
++// +2^63 where PPC saturates. Rounded forms use std::nearbyint, which follows
++// the host rounding mode that the FPSCR RN bits set.
++//   fctiw*: NaN -> 0x0000000080000000; >= 2^31 -> 0x000000007FFFFFFF;
++//           < -2^31 -> 0xFFFFFFFF80000000; else the int32 sign-extended.
++//   fctid*: NaN -> 0x8000000000000000; >= 2^63 -> INT64_MAX; < -2^63 -> INT64_MIN.
++inline uint64_t ppc_fctiw_bits(double x, bool toward_zero) {
++  if (std::isnan(x))
++    return 0x0000000080000000ull;
++  const double r = toward_zero ? std::trunc(x) : std::nearbyint(x);
++  if (r >= 2147483648.0)
++    return 0x000000007FFFFFFFull;
++  if (r < -2147483648.0)
++    return 0xFFFFFFFF80000000ull;
++  return uint64_t(int64_t(int32_t(r)));
++}
++
++inline uint64_t ppc_fctid_bits(double x, bool toward_zero) {
++  if (std::isnan(x))
++    return 0x8000000000000000ull;
++  const double r = toward_zero ? std::trunc(x) : std::nearbyint(x);
++  if (r >= 9223372036854775808.0)
++    return 0x7FFFFFFFFFFFFFFFull;
++  if (r < -9223372036854775808.0)
++    return 0x8000000000000000ull;
++  return uint64_t(int64_t(r));
 +}
 +
  }  // namespace rex::ppc
@@ -347,8 +378,93 @@ index 866943be102014bb85a1d4cb30b4167c9c42f61c..1fdfbf465cae9714110cad2b1443ab44
    std::vector<uint8_t> buffer_;
  };
  
+diff --git a/src/codegen/builders/arithmetic.cpp b/src/codegen/builders/arithmetic.cpp
+index 3908bdf9e6c6ed0f6251279b11044cb42e81d7b6..50897c46ab2772f8006d8041bfa1f4f9f7f2b745 100644
+--- a/src/codegen/builders/arithmetic.cpp
++++ b/src/codegen/builders/arithmetic.cpp
+@@ -94,54 +94,55 @@ bool build_addc(BuilderContext& ctx) {
+ //=============================================================================
+ // Division
+ //=============================================================================
+-// PPC division instructions do NOT trap on divide-by-zero - they produce undefined results.
+-// We generate safe division that returns 0 when the divisor is zero.
++// PPC division instructions do NOT trap on divide-by-zero - the result is undefined (Book I).
++// F-13: follow the pinned QEMU 970 oracle: a zero divisor (or the signed overflow case
++// MIN / -1) is replaced by 1, so rD receives the dividend; word forms zero-extend.
+ 
+ bool build_divd(BuilderContext& ctx) {
+   // divd rD,rA,rB: rD = rA / rB (64-bit signed)
+-  // Safe division: return 0 if divisor is zero or INT64_MIN / -1 (UB in C)
++  // Zero divisor or INT64_MIN / -1 (UB in C): rD = rA, as in QEMU
+   auto rD = ctx.r(ctx.insn.operands[0]);
+   auto rA = ctx.r(ctx.insn.operands[1]);
+   auto rB = ctx.r(ctx.insn.operands[2]);
+   ctx.println(
+-      "\t{}.s64 = ({}.s64 && !({}.s64 == INT64_MIN && {}.s64 == -1)) ? {}.s64 / {}.s64 : 0;", rD,
+-      rB, rA, rB, rA, rB);
++      "\t{}.s64 = ({}.s64 && !({}.s64 == INT64_MIN && {}.s64 == -1)) ? {}.s64 / {}.s64 : {}.s64;",
++      rD, rB, rA, rB, rA, rB, rA);
+   emitRecordFormCompare(ctx);
+   return true;
+ }
+ 
+ bool build_divdu(BuilderContext& ctx) {
+   // divdu rD,rA,rB: rD = rA / rB (64-bit unsigned)
+-  // Safe division: return 0 if divisor is zero
++  // Zero divisor: rD = rA, as in QEMU
+   auto rD = ctx.r(ctx.insn.operands[0]);
+   auto rA = ctx.r(ctx.insn.operands[1]);
+   auto rB = ctx.r(ctx.insn.operands[2]);
+-  ctx.println("\t{}.u64 = {}.u64 ? {}.u64 / {}.u64 : 0;", rD, rB, rA, rB);
++  ctx.println("\t{}.u64 = {}.u64 ? {}.u64 / {}.u64 : {}.u64;", rD, rB, rA, rB, rA);
+   emitRecordFormCompare(ctx);
+   return true;
+ }
+ 
+ bool build_divw(BuilderContext& ctx) {
+   // divw rD,rA,rB: rD = rA / rB (32-bit signed)
+-  // Safe division: return 0 if divisor is zero or INT32_MIN / -1 (UB in C)
++  // Zero divisor or INT32_MIN / -1 (UB in C): rD = zero-extended rA, as in QEMU
+   auto rD = ctx.r(ctx.insn.operands[0]);
+   auto rA = ctx.r(ctx.insn.operands[1]);
+   auto rB = ctx.r(ctx.insn.operands[2]);
+   ctx.println(
+       "\t{}.u64 = uint32_t(({}.s32 && !({}.s32 == INT32_MIN && {}.s32 == -1)) ? {}.s32 / {}.s32 : "
+-      "0);",
+-      rD, rB, rA, rB, rA, rB);
++      "{}.s32);",
++      rD, rB, rA, rB, rA, rB, rA);
+   emitRecordFormCompare(ctx);
+   return true;
+ }
+ 
+ bool build_divwu(BuilderContext& ctx) {
+   // divwu rD,rA,rB: rD = rA / rB (32-bit unsigned)
+-  // Safe division: return 0 if divisor is zero
++  // Zero divisor: rD = zero-extended rA, as in QEMU
+   auto rD = ctx.r(ctx.insn.operands[0]);
+   auto rA = ctx.r(ctx.insn.operands[1]);
+   auto rB = ctx.r(ctx.insn.operands[2]);
+-  ctx.println("\t{}.u64 = uint32_t({}.u32 ? {}.u32 / {}.u32 : 0);", rD, rB, rA, rB);
++  ctx.println("\t{}.u64 = uint32_t({}.u32 ? {}.u32 / {}.u32 : {}.u32);", rD, rB, rA, rB, rA);
+   emitRecordFormCompare(ctx);
+   return true;
+ }
+@@ -151,8 +152,10 @@ bool build_divwu(BuilderContext& ctx) {
+ //=============================================================================
+ 
+ bool build_mulhw(BuilderContext& ctx) {
+-  ctx.println("\t{}.s64 = (int64_t({}.s32) * int64_t({}.s32)) >> 32;", ctx.r(ctx.insn.operands[0]),
+-              ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[2]));
++  // F-13: the high half of rD is undefined (Book I); the QEMU 970 oracle zero-extends.
++  ctx.println("\t{}.u64 = uint32_t((int64_t({}.s32) * int64_t({}.s32)) >> 32);",
++              ctx.r(ctx.insn.operands[0]), ctx.r(ctx.insn.operands[1]),
++              ctx.r(ctx.insn.operands[2]));
+   emitRecordFormCompare(ctx);
+   return true;
+ }
 diff --git a/src/codegen/builders/floating_point.cpp b/src/codegen/builders/floating_point.cpp
-index 170224164084692e93d674259dbf215c82cd3e21..801ca92d50a19a2e573045ed3c2849ea1e0ce593 100644
+index 170224164084692e93d674259dbf215c82cd3e21..7244af9f5acae741baa0c4f89c054fb4f834ac35 100644
 --- a/src/codegen/builders/floating_point.cpp
 +++ b/src/codegen/builders/floating_point.cpp
 @@ -12,6 +12,8 @@
@@ -360,7 +476,57 @@ index 170224164084692e93d674259dbf215c82cd3e21..801ca92d50a19a2e573045ed3c2849ea
  namespace rex::codegen {
  
  //=============================================================================
-@@ -197,67 +199,67 @@ bool build_fdivs(BuilderContext& ctx) {
+@@ -58,41 +60,29 @@ bool build_fcfid(BuilderContext& ctx) {
+ 
+ bool build_fctid(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println(
+-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+-      "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
+-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.u64 = rex::ppc::ppc_fctid_bits({}.f64, false);", ctx.f(ctx.insn.operands[0]),
++              ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fctidz(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println(
+-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+-      "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
+-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.u64 = rex::ppc::ppc_fctid_bits({}.f64, true);", ctx.f(ctx.insn.operands[0]),
++              ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fctiw(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println(
+-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x80000000U) : "
+-      "({1}.f64 >= double(INT_MAX)) ? INT_MAX : "
+-      "simde_mm_cvtsd_si32(simde_mm_load_sd(&{1}.f64));",
+-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.u64 = rex::ppc::ppc_fctiw_bits({}.f64, false);", ctx.f(ctx.insn.operands[0]),
++              ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+ bool build_fctiwz(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println(
+-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x80000000U) : "
+-      "({1}.f64 >= double(INT_MAX)) ? INT_MAX : "
+-      "simde_mm_cvttsd_si32(simde_mm_load_sd(&{1}.f64));",
+-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
++  ctx.println("\t{}.u64 = rex::ppc::ppc_fctiw_bits({}.f64, true);", ctx.f(ctx.insn.operands[0]),
++              ctx.f(ctx.insn.operands[1]));
+   return true;
+ }
+ 
+@@ -197,67 +187,67 @@ bool build_fdivs(BuilderContext& ctx) {
  // Fused Multiply-Add
  //=============================================================================
  
@@ -1824,6 +1990,100 @@ index b94fe9e4814b7e66305d3b983732aebdfb0bced4..00bf42fdaec1bfdf61cb77e7daa0f40d
  }
  
  void ReXApp::OnResize(ui::UISetupEvent& e) {
+diff --git a/tests/ppc/asm/instr_divd.s b/tests/ppc/asm/instr_divd.s
+index cafc90a6969e42c6e9b7e1f16e50381a6409cc9d..5f6a6a88f4920b454e67ea198b231951cdb81a0e 100644
+--- a/tests/ppc/asm/instr_divd.s
++++ b/tests/ppc/asm/instr_divd.s
+@@ -164,3 +164,11 @@ test_divd_8_constant:
+ #  #_ REGISTER_OUT r3 0
+ #  #_ REGISTER_OUT r4 0x8000000000000000
+ #  #_ REGISTER_OUT r5 -1
++
++# F-13: a zero divisor gives the dividend (QEMU 970 oracle).
++test_divd_by_zero_qemu:
++  #_ REGISTER_IN r4 0x123456789
++  #_ REGISTER_IN r5 0
++  divd r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x123456789
+diff --git a/tests/ppc/asm/instr_divdu.s b/tests/ppc/asm/instr_divdu.s
+index 0829c63dee3ffab1566d32169cfffdb4cd4d3bbf..cc8e613b72f0f034e876717316bed6ee05af78f4 100644
+--- a/tests/ppc/asm/instr_divdu.s
++++ b/tests/ppc/asm/instr_divdu.s
+@@ -181,3 +181,11 @@ test_divdu_11:
+   #_ REGISTER_OUT r0 0
+   #_ REGISTER_OUT r3 0xFFFFFFFF
+   #_ REGISTER_OUT cr 0x0000000020000000
++
++# F-13: a zero divisor gives the dividend (QEMU 970 oracle).
++test_divdu_by_zero_qemu:
++  #_ REGISTER_IN r4 0x123456789
++  #_ REGISTER_IN r5 0
++  divdu r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x123456789
+diff --git a/tests/ppc/asm/instr_divw.s b/tests/ppc/asm/instr_divw.s
+index ff01b8be5e3a8a32b61509d01cfd45a4a69296db..ecd6013d900a01a2510b6623873821b09f9dfc0c 100644
+--- a/tests/ppc/asm/instr_divw.s
++++ b/tests/ppc/asm/instr_divw.s
+@@ -221,3 +221,19 @@ test_divw_11_constant:
+ #  #_ REGISTER_OUT r3 0
+ #  #_ REGISTER_OUT r4 0x80000000
+ #  #_ REGISTER_OUT r5 -1
++
++# F-13: a zero divisor or INT32_MIN / -1 gives the dividend, zero-extended,
++# as in the pinned QEMU 970 oracle (Book I leaves the result undefined).
++test_divw_by_zero_qemu:
++  #_ REGISTER_IN r4 0x40
++  #_ REGISTER_IN r5 0
++  divw r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x40
++
++test_divw_overflow_qemu:
++  #_ REGISTER_IN r4 0xFFFFFFFF80000000
++  #_ REGISTER_IN r5 0xFFFFFFFFFFFFFFFF
++  divw r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x0000000080000000
+diff --git a/tests/ppc/asm/instr_divwu.s b/tests/ppc/asm/instr_divwu.s
+index a3e1b12a3faa7564ba3d215d338f8ce39ebae112..e255212f23075fd221e943a5db0787af53ff6fbb 100644
+--- a/tests/ppc/asm/instr_divwu.s
++++ b/tests/ppc/asm/instr_divwu.s
+@@ -237,3 +237,11 @@ test_divwu_14:
+   #_ REGISTER_OUT r0 0
+   #_ REGISTER_OUT r3 0xFFFFFFFF
+   #_ REGISTER_OUT cr 0x0000000020000000
++
++# F-13: a zero divisor gives the dividend, zero-extended (QEMU 970 oracle).
++test_divwu_by_zero_qemu:
++  #_ REGISTER_IN r4 0xFFFFFFFF80000001
++  #_ REGISTER_IN r5 0
++  divwu r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x0000000080000001
+diff --git a/tests/ppc/asm/instr_fctixz.s b/tests/ppc/asm/instr_fctixz.s
+index 4f132a68f532670b80a0499b10ab39f857144079..55bec7a809e2462e321af0168370cecdb4a38e2e 100644
+--- a/tests/ppc/asm/instr_fctixz.s
++++ b/tests/ppc/asm/instr_fctixz.s
+@@ -192,3 +192,17 @@ test_fctidz_10:
+ #   blr
+ #   #_ REGISTER_OUT f0 0xfff4000000000000
+ #   #_ REGISTER_OUT f1 0x8000000000000000
++
++# F-12: fctid rounds with the FPSCR mode (nearest-even by default): 2.5 -> 2.
++test_fctid_ties_even:
++  #_ REGISTER_IN f0 0x4004000000000000
++  fctid f1, f0
++  blr
++  #_ REGISTER_OUT f1 0x0000000000000002
++
++# F-12: fctidz saturates +2^63 to INT64_MAX.
++test_fctidz_two_pow_63:
++  #_ REGISTER_IN f0 0x43E0000000000000
++  fctidz f1, f0
++  blr
++  #_ REGISTER_OUT f1 0x7FFFFFFFFFFFFFFF
 diff --git a/tests/ppc/asm/instr_lfs_stfs_bits.s b/tests/ppc/asm/instr_lfs_stfs_bits.s
 new file mode 100644
 index 0000000000000000000000000000000000000000..6fe85744a670b95680dc98f1c0a8d44cb905626d
@@ -1869,6 +2129,73 @@ index 0000000000000000000000000000000000000000..6fe85744a670b95680dc98f1c0a8d44c
 +  blr
 +  #_ REGISTER_OUT r4 0x10001004
 +  #_ MEMORY_OUT 10001000 7F800001 7F800001 CCCCCCCC CCCCCCCC
+diff --git a/tests/ppc/asm/instr_mulhw.s b/tests/ppc/asm/instr_mulhw.s
+index e435cb58a79e312112e6b45b1c1f49265c6eda72..f93926cdadd80b41e5d03f1a8b0f146ddbbf87d5 100644
+--- a/tests/ppc/asm/instr_mulhw.s
++++ b/tests/ppc/asm/instr_mulhw.s
+@@ -1,3 +1,8 @@
++# F-13: the high 32 bits of rD are undefined in Book I. These expectations follow
++# the pinned QEMU 970 oracle (MSR[SF]=0), which zero-extends. Before F-13 they
++# expected sign extension (0xFFFFFFFFFFFFFFFF).
++
++
+ test_mulhw_1:
+   #_ REGISTER_IN r4 1
+   #_ REGISTER_IN r5 0
+@@ -21,7 +26,7 @@ test_mulhw_2:
+   #_ REGISTER_IN r5 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
+@@ -31,7 +36,7 @@ test_mulhw_2_constant:
+   li r5, 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
+@@ -40,7 +45,7 @@ test_mulhw_3:
+   #_ REGISTER_IN r5 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0x00000001FFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
+@@ -50,7 +55,7 @@ test_mulhw_3_constant:
+   li r5, 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0x00000001FFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
+@@ -81,7 +86,7 @@ test_mulhw_5:
+   #_ REGISTER_IN r5 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0xFFFFFFFFFFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
+@@ -90,7 +95,7 @@ test_mulhw_5_constant:
+   li r5, 1
+   mulhw r3, r4, r5
+   blr
+-  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
++  #_ REGISTER_OUT r3 0x00000000FFFFFFFF
+   #_ REGISTER_OUT r4 0xFFFFFFFFFFFFFFFF
+   #_ REGISTER_OUT r5 1
+ 
 diff --git a/tests/ppc/asm/instr_update_forms.s b/tests/ppc/asm/instr_update_forms.s
 new file mode 100644
 index 0000000000000000000000000000000000000000..2181503b217aac64cbc61b3401a86168cafd4f45
