@@ -141,10 +141,10 @@ index 0ede54262059bff41c8c1f5047602fe406d68e03..4a95dfeb682dc0c6535196677530d15a
    }
  };
 diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
-index 3c2fe09065d089f949314425bd08e09ab5082d68..63ace0991f054f1db5f1520512f6fa89cdd0302b 100644
+index 3c2fe09065d089f949314425bd08e09ab5082d68..bd19a7e95bab2e8a7d0245d5d1edd744cfc84fbc 100644
 --- a/include/rex/ppc/intrinsics.h
 +++ b/include/rex/ppc/intrinsics.h
-@@ -393,6 +393,49 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+@@ -393,6 +393,98 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
    return simde_mm_packus_epi16(r_lo, r_hi);
  }
  
@@ -189,6 +189,55 @@ index 3c2fe09065d089f949314425bd08e09ab5082d68..63ace0991f054f1db5f1520512f6fa89
 +  }
 +  // exp < 874: Book I leaves the result undefined; this gives signed zero.
 +  return r;
++}
++
++
++// F-11: VMX vmaddfp/vnmsubfp are fused (one rounding), as in QEMU's
++// float32_muladd. simde_mm_fmadd_ps is not fused on x86 without FMA or on
++// ARMv7 without VFPv4, so this picks a fused path for each host.
++inline simde__m128 vmx_fmadd_ps(simde__m128 a, simde__m128 b, simde__m128 c) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  return simde__m128_from_neon_f32(vfmaq_f32(simde__m128_to_neon_f32(c),
++                                             simde__m128_to_neon_f32(a),
++                                             simde__m128_to_neon_f32(b)));
++#elif defined(SIMDE_X86_FMA_NATIVE)
++  return _mm_fmadd_ps(a, b, c);
++#else
++  alignas(16) float va[4], vb[4], vc[4], vr[4];
++  simde_mm_store_ps(va, a);
++  simde_mm_store_ps(vb, b);
++  simde_mm_store_ps(vc, c);
++  for (int i = 0; i < 4; i++)
++    vr[i] = std::fmaf(va[i], vb[i], vc[i]);
++  return simde_mm_load_ps(vr);
++#endif
++}
++
++// F-11: vexptefp estimate (same polynomial as before) with range handling:
++// NaN gives a quiet NaN, +inf or x >= 128 gives +inf, and x < -126 gives +0
++// (the result would be denormal or smaller, and VMX flushes denormals).
++inline simde__m128 vmx_vexptefp_est(simde__m128 x) {
++  simde__m128 n = simde_mm_round_ps(x, SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);
++  simde__m128 f = simde_mm_sub_ps(x, n);
++  simde__m128 p = simde_mm_set1_ps(1.8775767e-3f);
++  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(8.9893397e-3f));
++  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(5.5826318e-2f));
++  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(2.4015361e-1f));
++  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(6.9315308e-1f));
++  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(1.0f));
++  // Clamp n before building 2^n so the exponent field cannot wrap.
++  simde__m128 nc = simde_mm_min_ps(simde_mm_max_ps(n, simde_mm_set1_ps(-126.0f)),
++                                   simde_mm_set1_ps(127.0f));
++  simde__m128i exp_bits = simde_mm_slli_epi32(
++      simde_mm_add_epi32(simde_mm_cvttps_epi32(nc), simde_mm_set1_epi32(127)), 23);
++  simde__m128 r = simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits));
++  const simde__m128 too_big = simde_mm_cmpge_ps(x, simde_mm_set1_ps(128.0f));
++  const simde__m128 too_small = simde_mm_cmplt_ps(x, simde_mm_set1_ps(-126.0f));
++  const simde__m128 is_nan = simde_mm_cmpunord_ps(x, x);
++  r = simde_mm_blendv_ps(r, simde_mm_set1_ps(INFINITY), too_big);
++  r = simde_mm_blendv_ps(r, simde_mm_setzero_ps(), too_small);
++  const simde__m128 qnan = simde_mm_or_ps(x, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x00400000)));
++  return simde_mm_blendv_ps(r, qnan, is_nan);
 +}
 +
  }  // namespace rex::ppc
@@ -609,6 +658,68 @@ index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..160af4898c52fafc9850a114c5b53910
                ctx.ea(), ctx.temp());
 -  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
 +  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+diff --git a/src/codegen/builders/vector.cpp b/src/codegen/builders/vector.cpp
+index cbdd7f791a3fc0b65ae701b9fa84ef76b28c8e75..794e041df0ed85cba2666658976b35434938c43c 100644
+--- a/src/codegen/builders/vector.cpp
++++ b/src/codegen/builders/vector.cpp
+@@ -93,8 +93,8 @@ bool build_vmulfp128(BuilderContext& ctx) {
+ bool build_vmaddfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+   ctx.println(
+-      "\tsimde_mm_store_ps({}.f32, simde_mm_add_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)));",
++      "\tsimde_mm_store_ps({}.f32, rex::ppc::vmx_fmadd_ps(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)));",
+       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
+       ctx.v(ctx.insn.operands[3]));
+   return true;
+@@ -105,8 +105,9 @@ bool build_vnmsubfp(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(true);
+   ctx.println(
+       "\tsimde_mm_store_ps({}.f32, "
+-      "simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(simde_mm_load_ps({}.f32), "
+-      "simde_mm_load_ps({}.f32)), simde_mm_load_ps({}.f32)), "
++      "simde_mm_xor_ps(rex::ppc::vmx_fmadd_ps(simde_mm_load_ps({}.f32), "
++      "simde_mm_load_ps({}.f32), simde_mm_xor_ps(simde_mm_load_ps({}.f32), "
++      "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))))), "
+       "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
+       ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]), ctx.v(ctx.insn.operands[2]),
+       ctx.v(ctx.insn.operands[3]));
+@@ -141,32 +142,9 @@ bool build_vrsqrtefp(BuilderContext& ctx) {
+ }
+ 
+ bool build_vexptefp(BuilderContext& ctx) {
+-  // SIMD exp2 estimate (~12-bit precision, matching PPC vexptefp spec)
+-  // Algorithm: exp2(x) = 2^n * poly(f), where n = floor(x), f = x - n
+-  auto vD = ctx.v(ctx.insn.operands[0]);
+-  auto vA = ctx.v(ctx.insn.operands[1]);
++  // SIMD exp2 estimate (~12-bit precision) with range handling (F-11)
+   ctx.emit_set_flush_mode(true);
+-  ctx.println("\t{{");
+-  ctx.println("\t\tsimde__m128 x = simde_mm_load_ps({}.f32);", vA);
+-  ctx.println(
+-      "\t\tsimde__m128 n = simde_mm_round_ps(x, "
+-      "SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);");
+-  ctx.println("\t\tsimde__m128 f = simde_mm_sub_ps(x, n);");
+-  // 4th-order minimax polynomial for 2^f, f in [0,1), ~12-bit accuracy
+-  ctx.println("\t\tsimde__m128 p = simde_mm_set1_ps(1.8775767e-3f);");
+-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(8.9893397e-3f));");
+-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(5.5826318e-2f));");
+-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(2.4015361e-1f));");
+-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(6.9315308e-1f));");
+-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(1.0f));");
+-  // Construct 2^n by adding n to the IEEE 754 exponent bias and shifting into place
+-  ctx.println("\t\tsimde__m128i exp_bits = simde_mm_slli_epi32(");
+-  ctx.println("\t\t\tsimde_mm_add_epi32(simde_mm_cvttps_epi32(n), simde_mm_set1_epi32(127)), 23);");
+-  ctx.println(
+-      "\t\tsimde_mm_store_ps({}.f32, "
+-      "simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits)));",
+-      vD);
+-  ctx.println("\t}}");
++  ctx.emit_vec_fp_unary_expr("rex::ppc::vmx_vexptefp_est(simde_mm_load_ps({vA}.f32))");
    return true;
  }
  
@@ -1852,6 +1963,61 @@ index 0000000000000000000000000000000000000000..2181503b217aac64cbc61b3401a86168
 +  stfdu f1, 8(r4)
 +  blr
 +  #_ REGISTER_OUT r4 0x0000000010001008
+diff --git a/tests/ppc/asm/instr_vexptefp.s b/tests/ppc/asm/instr_vexptefp.s
+index ae85683844399434c62bc52c349a47d9171de338..d0bc501136860eecb3fe008d7486067f093ee6e7 100644
+--- a/tests/ppc/asm/instr_vexptefp.s
++++ b/tests/ppc/asm/instr_vexptefp.s
+@@ -4,3 +4,10 @@ test_vexptefp_1:
+   blr
+   #_ REGISTER_OUT v3 [40000000, 40400000, 40800000, 40A00000]
+   #_ REGISTER_OUT v4 [40800000, 41000000, 41800000, 42000000]
++
++test_vexptefp_range:
++  # F-11: -200 -> +0, 1000 -> +inf, +inf -> +inf, QNaN -> QNaN.
++  #_ REGISTER_IN v3 [C3480000, 447A0000, 7F800000, 7FC00000]
++  vexptefp v4, v3
++  blr
++  #_ REGISTER_OUT v4 [00000000, 7F800000, 7F800000, 7FC00000]
+diff --git a/tests/ppc/asm/instr_vmaddfp.s b/tests/ppc/asm/instr_vmaddfp.s
+index 74005af4ca41001ed623ecf02c4e230df7b7e182..a045431a34b4172ff573c60e339c052412255999 100644
+--- a/tests/ppc/asm/instr_vmaddfp.s
++++ b/tests/ppc/asm/instr_vmaddfp.s
+@@ -3,7 +3,9 @@ test_vmaddfp_1:
+   # 1.0, 1.5, 1.1, 1.9
+   vmaddfp v3, v4, v4, v4
+   blr
+-  #_ REGISTER_OUT v3 [40000000, 40700000, 4013d70a, 40b051eb]
++  #_ REGISTER_OUT v3 [40000000, 40700000, 4013d70b, 40b051eb]
++  # F-11: vmaddfp is fused (one rounding, as QEMU float32_muladd); lane 2 is
++  # 4013d70b fused, 4013d70a when the product is rounded first.
+   #_ REGISTER_OUT v4 [3f800000, 3fc00000, 3f8ccccd, 3ff33333]
+   # 2.0, 3.75, 2.31, 5.51
+   # 40b051eb is actually 5.50999975, not 5.51?
+@@ -36,4 +38,22 @@ test_vmaddfp_3:
+   #_ REGISTER_OUT v4 [40a00000, 40a00000, 3f800000, 3f800000]
+   #_ REGISTER_OUT v5 [40a00000, 40a00000, 3f800000, 3f800000]
+   #_ REGISTER_OUT v6 [3f800000, 3f800000, 3f800000, 3f800000]
+-  
+\ No newline at end of file
++  
++test_vmaddfp_fused:
++  # (1 + 2^-23) * (1 - 2^-24) - 1: fused keeps 2^-24 - 2^-47; rounding the
++  # product first gives exactly 1.0 and a result of 0.
++  #_ REGISTER_IN v4 [3f800001, 3f800001, 3f800001, 3f800001]
++  #_ REGISTER_IN v5 [3f7fffff, 3f7fffff, 3f7fffff, 3f7fffff]
++  #_ REGISTER_IN v6 [bf800000, bf800000, bf800000, bf800000]
++  vmaddfp v3, v4, v5, v6
++  blr
++  #_ REGISTER_OUT v3 [337ffffe, 337ffffe, 337ffffe, 337ffffe]
++
++test_vnmsubfp_fused:
++  # -((1 + 2^-23) * (1 - 2^-24) - 1), fused.
++  #_ REGISTER_IN v4 [3f800001, 3f800001, 3f800001, 3f800001]
++  #_ REGISTER_IN v5 [3f7fffff, 3f7fffff, 3f7fffff, 3f7fffff]
++  #_ REGISTER_IN v6 [3f800000, 3f800000, 3f800000, 3f800000]
++  vnmsubfp v3, v4, v5, v6
++  blr
++  #_ REGISTER_OUT v3 [b37ffffe, b37ffffe, b37ffffe, b37ffffe]
 diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 index 7bd264bce75d74de2ef1875e9c0a54488716a82a..3137d3ba3442b202574cbfe469f2e6ce63ada5ec 100644
 --- a/tests/unit/CMakeLists.txt

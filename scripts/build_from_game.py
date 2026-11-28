@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 REPO = Path(__file__).resolve().parents[1]
 SDK_URL = "https://github.com/rexglue/rexglue-sdk.git"
 SDK_REVISION = "c94f5ebdcb3c9d1a460ca48e04f9758448f8d518"
-SDK_PATCH_SHA256 = "6cc1adee8445bf0c7a99e92d9bf05425f3f01ec1ca18c5654f02cd69f0933459"
+SDK_PATCH_SHA256 = "72caf26d5a64c1322cc9a4e07f1e537e4d50e90ff6d7813a9a11ee2891e8e67d"
 # Exact output of the pinned SDK's RefreshGeneratedGlue emitter for this
 # project's stable name/version/entrypoint directory. Codegen intentionally
 # replaces the public seed template with this SDK-owned file.
