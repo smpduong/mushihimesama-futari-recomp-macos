@@ -140,6 +140,60 @@ index 0ede54262059bff41c8c1f5047602fe406d68e03..4a95dfeb682dc0c6535196677530d15a
 +    fpscr.restoreGuestBits(saved_fpscr);
    }
  };
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+index 3c2fe09065d089f949314425bd08e09ab5082d68..63ace0991f054f1db5f1520512f6fa89cdd0302b 100644
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -393,6 +393,49 @@ inline simde__m128i simde_mm_sllv_epi8(simde__m128i a, simde__m128i count) {
+   return simde_mm_packus_epi16(r_lo, r_hi);
+ }
+ 
++
++// F-10: Book I single <-> double conversions for lfs* and stfs*, done on bits.
++// Host float conversions set the quiet bit of a signaling NaN and round on
++// narrowing; PPC copies NaN payloads unchanged and stfs selects bits (no
++// rounding). These follow Book I 4.6.2/4.6.3 (same as QEMU's todouble/tosingle).
++inline uint64_t lfs_to_double_bits(uint32_t w) {
++  const uint32_t abs_w = w & 0x7FFFFFFFu;
++  uint64_t r = uint64_t(w >> 31) << 63;
++  if (abs_w >= 0x00800000u) {
++    if ((w & 0x7F800000u) == 0x7F800000u) {
++      // Infinity or NaN: keep the fraction bits as they are.
++      r |= uint64_t(0x7FF) << 52;
++      r |= uint64_t(w & 0x007FFFFFu) << 29;
++    } else {
++      // Normal: WORD0:1 || not(WORD1) x3 || WORD2:31 || 29 zeros.
++      r = uint64_t(w >> 30) << 62;
++      r |= uint64_t(((w >> 30) & 1u) ^ 1u) * 7u << 59;
++      r |= uint64_t(w & 0x3FFFFFFFu) << 29;
++    }
++  } else if (abs_w != 0) {
++    // Single denormal: normalize into a double (exact).
++    const int msb = 31 - __builtin_clz(abs_w);  // 0..22
++    r |= uint64_t(msb + 874) << 52;
++    r |= (uint64_t(abs_w) << (52 - msb)) & 0x000FFFFFFFFFFFFFull;
++  }
++  return r;
++}
++
++inline uint32_t stfs_from_double_bits(uint64_t d) {
++  const int exp = int((d >> 52) & 0x7FF);
++  if (exp > 896) {
++    // No denormalization (includes infinity and NaN): select bits, no rounding.
++    return uint32_t((d >> 62) << 30) | uint32_t((d >> 29) & 0x3FFFFFFFu);
++  }
++  uint32_t r = uint32_t(d >> 63) << 31;
++  if (exp >= 874) {
++    // Single denormal result: shift the significand right, truncating.
++    r |= uint32_t(((1ull << 52) | (d & 0x000FFFFFFFFFFFFFull)) >> (896 + 30 - exp));
++  }
++  // exp < 874: Book I leaves the result undefined; this gives signed zero.
++  return r;
++}
++
+ }  // namespace rex::ppc
+ 
+ //=============================================================================
 diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
 index 1f524802ee642116261f190563b6246a3b6ede27..3ad7e027fc62e314529d9cc5d35c3cc79a8a9b04 100644
 --- a/include/rex/rex_app.h
@@ -408,7 +462,7 @@ index dbc8d51538acce81bc33166b4679036736844a21..63f40d3823223cf9d419220efaa49317
  
  /**
 diff --git a/src/codegen/builders/memory.cpp b/src/codegen/builders/memory.cpp
-index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d905d77d42 100644
+index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..160af4898c52fafc9850a114c5b539107ea72349 100644
 --- a/src/codegen/builders/memory.cpp
 +++ b/src/codegen/builders/memory.cpp
 @@ -102,7 +102,7 @@ bool build_lhau(BuilderContext& ctx) {
@@ -438,6 +492,24 @@ index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d9
    return true;
  }
  
+@@ -243,7 +243,7 @@ bool build_lfs(BuilderContext& ctx) {
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{});", static_cast<int32_t>(ctx.insn.operands[1]));
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  ctx.println("\t{}.u64 = rex::ppc::lfs_to_double_bits({}.u32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+   return true;
+ }
+ 
+@@ -253,7 +253,7 @@ bool build_lfsx(BuilderContext& ctx) {
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+   ctx.println("{}.u32);", ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
++  ctx.println("\t{}.u64 = rex::ppc::lfs_to_double_bits({}.u32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+   return true;
+ }
+ 
 @@ -263,7 +263,7 @@ bool build_lfdu(BuilderContext& ctx) {
    ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
@@ -456,20 +528,24 @@ index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d9
    return true;
  }
  
-@@ -284,7 +284,7 @@ bool build_lfsu(BuilderContext& ctx) {
+@@ -283,8 +283,8 @@ bool build_lfsu(BuilderContext& ctx) {
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
    ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
-   ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
 -  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = rex::ppc::lfs_to_double_bits({}.u32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
 +  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
    return true;
  }
  
-@@ -295,7 +295,7 @@ bool build_lfsux(BuilderContext& ctx) {
+@@ -294,8 +294,8 @@ bool build_lfsux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
    ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
-   ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+-  ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
 -  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = rex::ppc::lfs_to_double_bits({}.u32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
 +  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
    return true;
  }
@@ -483,6 +559,24 @@ index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d9
    return true;
  }
  
+@@ -486,7 +486,7 @@ bool build_stfiwx(BuilderContext& ctx) {
+ 
+ bool build_stfs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  ctx.println("\t{}.u32 = rex::ppc::stfs_from_double_bits({}.u64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+   ctx.print("{}", ctx.mmio_check_d_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+@@ -496,7 +496,7 @@ bool build_stfs(BuilderContext& ctx) {
+ 
+ bool build_stfsx(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  ctx.println("\t{}.u32 = rex::ppc::stfs_from_double_bits({}.u64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+   ctx.print("{}", ctx.mmio_check_x_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
 @@ -510,7 +510,7 @@ bool build_stfdu(BuilderContext& ctx) {
    ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
@@ -492,16 +586,24 @@ index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d9
    return true;
  }
  
-@@ -521,7 +521,7 @@ bool build_stfsu(BuilderContext& ctx) {
+@@ -519,21 +519,21 @@ bool build_stfsu(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
-   ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  ctx.println("\t{}.u32 = rex::ppc::stfs_from_double_bits({}.u64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
    ctx.println("\tREX_STORE_U32({}, {}.u32);", ctx.ea(), ctx.temp());
 -  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
 +  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
    return true;
  }
  
-@@ -533,7 +533,7 @@ bool build_stfsux(BuilderContext& ctx) {
+ bool build_stfsux(BuilderContext& ctx) {
+   // Store Floating-point Single with Update Indexed
+   ctx.emit_set_flush_mode(false);
+-  ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
++  ctx.println("\t{}.u32 = rex::ppc::stfs_from_double_bits({}.u64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
                ctx.r(ctx.insn.operands[2]));
    ctx.println("\t{}({}, {}.u32);", ctx.mmio_check_x_form() ? "REX_MM_STORE_U32" : "REX_STORE_U32",
                ctx.ea(), ctx.temp());
@@ -1611,6 +1713,51 @@ index b94fe9e4814b7e66305d3b983732aebdfb0bced4..00bf42fdaec1bfdf61cb77e7daa0f40d
  }
  
  void ReXApp::OnResize(ui::UISetupEvent& e) {
+diff --git a/tests/ppc/asm/instr_lfs_stfs_bits.s b/tests/ppc/asm/instr_lfs_stfs_bits.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fe85744a670b95680dc98f1c0a8d44cb905626d
+--- /dev/null
++++ b/tests/ppc/asm/instr_lfs_stfs_bits.s
+@@ -0,0 +1,39 @@
++# F-10: lfs/stfs follow the Book I bit conversions.
++# A signaling NaN keeps its quiet bit clear through lfs + stfs, and stfs
++# truncates a double that is not single-representable (no rounding).
++
++test_lfs_stfs_snan_roundtrip:
++  #_ MEMORY_IN 10001000 7F 80 00 01 FF A5 5A 01 CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r4 0x10001000
++  lfs f1, 0(r4)
++  lfs f2, 4(r4)
++  stfs f1, 8(r4)
++  stfs f2, 12(r4)
++  blr
++  #_ MEMORY_OUT 10001000 7F800001 FFA55A01 7F800001 FFA55A01
++
++test_lfsx_stfsx_snan_roundtrip:
++  #_ MEMORY_IN 10001000 7F 80 00 01 CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r4 0x10001000
++  #_ REGISTER_IN r5 4
++  lfsx f1, 0, r4
++  stfsx f1, r4, r5
++  blr
++  #_ MEMORY_OUT 10001000 7F800001 7F800001 CCCCCCCC CCCCCCCC
++
++test_stfs_truncates:
++  #_ MEMORY_IN 10001000 3F F0 00 00 18 00 00 00 CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r4 0x10001000
++  lfd f1, 0(r4)
++  stfs f1, 8(r4)
++  blr
++  #_ MEMORY_OUT 10001000 3FF00000 18000000 3F800000 CCCCCCCC
++
++test_stfsu_snan:
++  #_ MEMORY_IN 10001000 7F 80 00 01 CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r4 0x10001000
++  lfs f1, 0(r4)
++  stfsu f1, 4(r4)
++  blr
++  #_ REGISTER_OUT r4 0x10001004
++  #_ MEMORY_OUT 10001000 7F800001 7F800001 CCCCCCCC CCCCCCCC
 diff --git a/tests/ppc/asm/instr_update_forms.s b/tests/ppc/asm/instr_update_forms.s
 new file mode 100644
 index 0000000000000000000000000000000000000000..2181503b217aac64cbc61b3401a86168cafd4f45

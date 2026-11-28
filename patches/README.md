@@ -2,7 +2,7 @@
 
 `rexglue-sdk-current.patch` is the reviewed source delta for the ReXGlue
 repository at `c94f5ebdcb3c9d1a460ca48e04f9758448f8d518`. Its SHA-256 is
-`7a68f6b25eae695e52068c0293dae207a9c89781438d8de9fb83c6a40b47586d`. The
+`6cc1adee8445bf0c7a99e92d9bf05425f3f01ec1ca18c5654f02cd69f0933459`. The
 23 required submodule revisions, including the MoltenVK override, are listed
 in [`sdk-submodules.txt`](sdk-submodules.txt).
 
