@@ -357,6 +357,159 @@ index 170224164084692e93d674259dbf215c82cd3e21..801ca92d50a19a2e573045ed3c2849ea
    return true;
  }
  
+diff --git a/src/codegen/builders/helpers.h b/src/codegen/builders/helpers.h
+index dbc8d51538acce81bc33166b4679036736844a21..63f40d3823223cf9d419220efaa493172e19aef0 100644
+--- a/src/codegen/builders/helpers.h
++++ b/src/codegen/builders/helpers.h
+@@ -172,6 +172,9 @@ inline void emitCompareImmediate(BuilderContext& ctx, const char* type_name, con
+ // Memory Operation Helpers
+ //=============================================================================
+ 
++// Update forms write the 32-bit EA into all 64 bits of rA (high half zero),
++// as in 32-bit mode (MSR[SF]=0). Writing only .u32 kept stale high bits (F-9).
++
+ /**
+  * Emit D-form load with update instruction.
+  *
+@@ -188,7 +191,7 @@ inline void emitLoadWithUpdate(BuilderContext& ctx, const char* load_macro) {
+   // rD = MEM[EA]
+   ctx.println("\t{}.u64 = {}({});", ctx.r(ctx.insn.operands[0]), load_macro, ctx.ea());
+   // rA = EA (update)
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+ }
+ 
+ /**
+@@ -204,7 +207,7 @@ inline void emitLoadXFormWithUpdate(BuilderContext& ctx, const char* load_macro)
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u64 = {}({});", ctx.r(ctx.insn.operands[0]), load_macro, ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+ }
+ 
+ /**
+@@ -224,7 +227,7 @@ inline void emitStoreWithUpdate(BuilderContext& ctx, const char* store_macro, co
+   // MEM[EA] = rS
+   ctx.println("\t{}({}, {}.{});", store_macro, ctx.ea(), ctx.r(ctx.insn.operands[0]), field);
+   // rA = EA (update)
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+ }
+ 
+ /**
+@@ -244,7 +247,7 @@ inline void emitStoreXFormWithUpdate(BuilderContext& ctx, const char* store_macr
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}({}, {}.{});", ctx.mmio_check_x_form() ? mmio_macro : store_macro, ctx.ea(),
+               ctx.r(ctx.insn.operands[0]), field);
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+ }
+ 
+ /**
+diff --git a/src/codegen/builders/memory.cpp b/src/codegen/builders/memory.cpp
+index 3dd7fa567f02e9456cc7e27368023339aeaf6c3c..c4d38ae2960e94d7df85e2fde7ae88d905d77d42 100644
+--- a/src/codegen/builders/memory.cpp
++++ b/src/codegen/builders/memory.cpp
+@@ -102,7 +102,7 @@ bool build_lhau(BuilderContext& ctx) {
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.s64 = int16_t(REX_LOAD_U16({}));", ctx.r(ctx.insn.operands[0]), ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+@@ -111,7 +111,7 @@ bool build_lhaux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.s64 = int16_t(REX_LOAD_U16({}));", ctx.r(ctx.insn.operands[0]), ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+@@ -139,7 +139,7 @@ bool build_lwaux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.s64 = int32_t(REX_LOAD_U32({}));", ctx.r(ctx.insn.operands[0]), ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+@@ -263,7 +263,7 @@ bool build_lfdu(BuilderContext& ctx) {
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u64 = REX_LOAD_U64({});", ctx.f(ctx.insn.operands[0]), ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+@@ -273,7 +273,7 @@ bool build_lfdux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u64 = REX_LOAD_U64({});", ctx.f(ctx.insn.operands[0]), ctx.ea());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+@@ -284,7 +284,7 @@ bool build_lfsu(BuilderContext& ctx) {
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
+   ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+@@ -295,7 +295,7 @@ bool build_lfsux(BuilderContext& ctx) {
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
+   ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+@@ -471,7 +471,7 @@ bool build_stfdux(BuilderContext& ctx) {
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\tREX_STORE_U64({}, {}.u64);", ctx.ea(), ctx.f(ctx.insn.operands[0]));
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
+@@ -510,7 +510,7 @@ bool build_stfdu(BuilderContext& ctx) {
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\tREX_STORE_U64({}, {}.u64);", ctx.ea(), ctx.f(ctx.insn.operands[0]));
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+@@ -521,7 +521,7 @@ bool build_stfsu(BuilderContext& ctx) {
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+   ctx.println("\tREX_STORE_U32({}, {}.u32);", ctx.ea(), ctx.temp());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+@@ -533,7 +533,7 @@ bool build_stfsux(BuilderContext& ctx) {
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}({}, {}.u32);", ctx.mmio_check_x_form() ? "REX_MM_STORE_U32" : "REX_STORE_U32",
+               ctx.ea(), ctx.temp());
+-  ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
++  ctx.println("\t{}.u64 = {};", ctx.r(ctx.insn.operands[1]), ctx.ea());
+   return true;
+ }
+ 
 diff --git a/src/codegen/project_recompiler.cpp b/src/codegen/project_recompiler.cpp
 index 240bcb0cfe7480b671a5e4541a545bce318f8f3d..e367f4490a629c1ef6d03de39fddf4e0bee10bbc 100644
 --- a/src/codegen/project_recompiler.cpp
@@ -1458,6 +1611,100 @@ index b94fe9e4814b7e66305d3b983732aebdfb0bced4..00bf42fdaec1bfdf61cb77e7daa0f40d
  }
  
  void ReXApp::OnResize(ui::UISetupEvent& e) {
+diff --git a/tests/ppc/asm/instr_update_forms.s b/tests/ppc/asm/instr_update_forms.s
+new file mode 100644
+index 0000000000000000000000000000000000000000..2181503b217aac64cbc61b3401a86168cafd4f45
+--- /dev/null
++++ b/tests/ppc/asm/instr_update_forms.s
+@@ -0,0 +1,88 @@
++# F-9: update forms write the 32-bit EA into all 64 bits of rA.
++# The input rA carries stale high bits; the output rA must have them cleared
++# (32-bit mode, MSR[SF]=0, matching the pinned QEMU 970 oracle).
++
++test_lwzu_hihalf:
++  #_ MEMORY_IN 10001000 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
++  #_ REGISTER_IN r4 0xFFFFFFFF10001000
++  lwzu r3, 4(r4)
++  blr
++  #_ REGISTER_OUT r3 0x0000000004050607
++  #_ REGISTER_OUT r4 0x0000000010001004
++
++test_lbzu_hihalf:
++  #_ MEMORY_IN 10001000 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
++  #_ REGISTER_IN r4 0x8000000010001000
++  lbzu r3, 1(r4)
++  blr
++  #_ REGISTER_OUT r3 0x0000000000000001
++  #_ REGISTER_OUT r4 0x0000000010001001
++
++test_lhzu_hihalf:
++  #_ MEMORY_IN 10001000 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
++  #_ REGISTER_IN r4 0xFFFFFFFF10001000
++  lhzu r3, 2(r4)
++  blr
++  #_ REGISTER_OUT r3 0x0000000000000203
++  #_ REGISTER_OUT r4 0x0000000010001002
++
++test_lhau_hihalf:
++  #_ MEMORY_IN 10001000 80 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
++  #_ REGISTER_IN r4 0xFFFFFFFF10001002
++  lhau r3, -2(r4)
++  blr
++  #_ REGISTER_OUT r3 0xFFFFFFFFFFFF8001
++  #_ REGISTER_OUT r4 0x0000000010001000
++
++test_lwzux_hihalf:
++  #_ MEMORY_IN 10001000 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
++  #_ REGISTER_IN r4 0xFFFFFFFF10001000
++  #_ REGISTER_IN r5 8
++  lwzux r3, r4, r5
++  blr
++  #_ REGISTER_OUT r3 0x0000000008090A0B
++  #_ REGISTER_OUT r4 0x0000000010001008
++  #_ REGISTER_OUT r5 8
++
++test_stwu_hihalf:
++  #_ MEMORY_IN 10001000 CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r3 0x0000000011223344
++  #_ REGISTER_IN r4 0xFFFFFFFF10001004
++  stwu r3, -4(r4)
++  blr
++  #_ REGISTER_OUT r4 0x0000000010001000
++  #_ MEMORY_OUT 10001000 11223344 CCCCCCCC CCCCCCCC CCCCCCCC
++
++test_stbu_hihalf:
++  #_ MEMORY_IN 10001000 CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r3 0x00000000000000AB
++  #_ REGISTER_IN r4 0x8000000010001000
++  stbu r3, 4(r4)
++  blr
++  #_ REGISTER_OUT r4 0x0000000010001004
++  #_ MEMORY_OUT 10001000 CCCCCCCC ABCCCCCC CCCCCCCC CCCCCCCC
++
++test_sthux_hihalf:
++  #_ MEMORY_IN 10001000 CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r3 0x000000000000BEEF
++  #_ REGISTER_IN r4 0xFFFFFFFF10001000
++  #_ REGISTER_IN r5 6
++  sthux r3, r4, r5
++  blr
++  #_ REGISTER_OUT r4 0x0000000010001006
++  #_ REGISTER_OUT r5 6
++  #_ MEMORY_OUT 10001000 CCCCCCCC CCCCBEEF CCCCCCCC CCCCCCCC
++
++test_lfsu_hihalf:
++  #_ MEMORY_IN 10001000 3F 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00
++  #_ REGISTER_IN r4 0xFFFFFFFF10001004
++  lfsu f1, -4(r4)
++  blr
++  #_ REGISTER_OUT r4 0x0000000010001000
++
++test_stfdu_hihalf:
++  #_ MEMORY_IN 10001000 CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC CC
++  #_ REGISTER_IN r4 0xFFFFFFFF10001000
++  stfdu f1, 8(r4)
++  blr
++  #_ REGISTER_OUT r4 0x0000000010001008
 diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 index 7bd264bce75d74de2ef1875e9c0a54488716a82a..3137d3ba3442b202574cbfe469f2e6ce63ada5ec 100644
 --- a/tests/unit/CMakeLists.txt
